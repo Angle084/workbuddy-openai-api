@@ -11,7 +11,7 @@ const net = require('node:net');
 const http = require('node:http');
 const https = require('node:https');
 const path = require('node:path');
-const { configFrom, createGateway, makeTransport, parseSse, convertChat, reasoningMemory, verifyGateway, VERSION } = require('./oa-gateway');
+const { configFrom, createGateway, makeTransport, parseSse, convertChat, reasoningMemory } = require('./oa-gateway');
 
 const token = 'local-test-token-not-for-production';
 const key = 'sk-test-transport-fixture';
@@ -213,6 +213,53 @@ test('health, authentication, route checks and local body limit', async t => {
   assert.equal(f.history.length, 0);
 });
 
+test('upload deadlines flush the error before releasing the in-memory input', async () => {
+  for (const [bodyMs, totalMs, status] of [[20, 2000, 408], [2000, 20, 504]]) {
+    let forwarded = false;
+    const server = createGateway(cfg({ bodyMs, totalMs, maxConcurrent: 1 }), { transport: { request() { forwarded = true; return json(reply()); } } });
+    server.address = () => ({ port: 42000 }); // No listener: only exercise the request lifecycle.
+    const req = Object.assign(new PassThrough(), { url: '/v1/chat/completions', method: 'POST', headers: { host: '127.0.0.1:42000', authorization: `Bearer ${token}` } });
+    const res = new PassThrough(); let result = '', actualStatus;
+    res.writeHead = s => { actualStatus = s; res.headersSent = true; };
+    res.on('data', b => { result += b; });
+    const closed = once(req, 'close');
+    try {
+      server.emit('request', req, res);
+      await wait(closed, 'input cleanup');
+      assert.ok(res.writableFinished); assert.equal(actualStatus, status);
+      assert.equal(JSON.parse(result).error.code, status === 408 ? 'request_body_timeout' : 'upstream_total_timeout');
+      assert.equal(forwarded, false);
+      await new Promise(resolve => setImmediate(resolve));
+      const next = Object.assign(new PassThrough(), { url: req.url, method: req.method, headers: req.headers });
+      const out = new PassThrough(); let nextStatus;
+      out.writeHead = s => { nextStatus = s; out.headersSent = true; }; out.resume();
+      const finished = once(out, 'finish'); next.end(JSON.stringify(body()));
+      server.emit('request', next, out); await wait(finished, 'next request');
+      assert.equal(nextStatus, 200); assert.equal(forwarded, true);
+    } finally { req.destroy(); res.destroy(); }
+  }
+});
+
+test('summary quota keeps a contiguous prefix in both response modes', async t => {
+  const parts = ['first', 'x'.repeat(256 * 1024), 'tail'];
+  const output = [summaryItem('rs_1', ...parts), msg('body')];
+  const f = await fixture(t, ({ body: b }) => b.stream ? sse([frame(completed(output))]) : json(reply(output)), { summary: 'auto' });
+  const streamed = await decode(await f.request(body({ stream: true })));
+  const regular = (await (await f.request(body())).json()).choices[0].message;
+  assert.equal(streamed.thinking, 'first'); assert.equal(regular.reasoning_content, 'first');
+  assert.equal(streamed.text, 'body'); assert.equal(regular.content, 'body');
+});
+
+test('split Unicode SSE line uses the same byte budget as an unsplit line', async () => {
+  const data = '中文'.repeat(16), line = 'data: ' + data, limit = Buffer.byteLength(line) + 1;
+  const buf = Buffer.from(line + '\r\n\r\n' + line + '\n\n');
+  async function decodeFrames(chunks, max) { const out = []; for await (const f of parseSse(chunks, max)) out.push(f.data); return out; }
+  for (const chunks of [[buf], Array.from(buf, b => Buffer.from([b]))]) {
+    assert.deepEqual(await decodeFrames(chunks, limit), [data, data]);
+    await assert.rejects(decodeFrames(chunks, limit - 1), { code: 'sse_event_too_large' });
+  }
+});
+
 test('standard SSE CRLF, LF, CR, split UTF-8, comments and multiline data', async t => {
   let round = 0;
   const f = await fixture(t, () => {
@@ -305,6 +352,23 @@ test('multi-turn tools round trip on the local HTTP server with bounded reasonin
   const a2 = call('weather', 2, '{}'); memory.remember('m', [r, a2]); assert.equal(memory.get('m', a).length, 0);
 });
 
+test('parallel tool history requires every result before a new turn; order is free', async t => {
+  const f = await fixture(t, () => json(reply([msg('ok')])));
+  const calls = ['call_a', 'call_b'].map(id => ({ id, type: 'function', function: { name: 'lookup', arguments: '{}' } }));
+  const first = [...body().messages, { role: 'assistant', tool_calls: calls }];
+  const result = id => ({ role: 'tool', tool_call_id: id, content: 'ok' });
+  for (const rest of [[result('call_b')], [result('call_b'), { role: 'user', content: 'next' }, result('call_a')],
+    [result('call_b'), { role: 'assistant', content: 'next' }, result('call_a')], [result('call_b'), result('call_b')]]) {
+    const response = await f.request(body({ messages: [...first, ...rest] }));
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'invalid_request');
+  }
+  assert.equal(f.history.length, 0);
+  const reverse = [...first, result('call_b'), { role: 'developer', content: 'context' }, result('call_a')];
+  assert.equal((await f.request(body({ messages: reverse }))).status, 200);
+  assert.deepEqual(f.history[0].body.input.filter(i => i.type === 'function_call_output').map(i => i.call_id), ['call_b', 'call_a']);
+});
+
 test('non-streaming output, limits, threading and failure are mapped correctly', async t => {
   const a = call('weather', 1, '{}');
   const f = await fixture(t, (_, i) => json(i === 1 ? reply([msg('中文'), a]) : i === 2 ? incomplete('max_output_tokens', [msg('part'), a]).response : reply([], { status: 'failed' })));
@@ -354,48 +418,6 @@ test('idle timeout before SSE data and after partial SSE; enforce concurrency', 
   assert.equal(fail.status, 504); assert.equal((await fail.json()).error.code, 'upstream_idle_timeout');
   const result = await decode(await f.request(body({ stream: true })));
   assert.equal(result.error.code, 'upstream_idle_timeout'); assert.equal(result.end, false);
-});
-
-test('installation verification uses the configured port and local mode never calls upstream', async t => {
-  const f = await fixture(t, () => { throw Error('unexpected upstream call'); });
-  const result = await verifyGateway(cfg({ port: f.port }));
-  assert.equal(result.ok, true); assert.equal(result.authStatus, 401); assert.equal(result.upstreamAttempts, 0);
-  assert.equal(f.history.length, 0);
-});
-
-test('installation verification rejects a same-version synthetic probe without sending any credentials', async t => {
-  const requests = [];
-  const wrong = http.createServer((req, res) => {
-    requests.push({ path: req.url, hasAuth: Boolean(req.headers.authorization) });
-    res.end(JSON.stringify({ ok: true, version: VERSION, mode: 'probe' }));
-  });
-  t.after(track(wrong));
-  const port = await listen(wrong);
-  const result = await verifyGateway(cfg({ port }), { mode: 'text', model: 'mock-model' });
-  assert.equal(result.ok, false); assert.equal(result.code, 'wrong_gateway_version'); assert.equal(result.upstreamAttempts, 0);
-  assert.deepEqual(requests, [{ path: '/health', hasAuth: false }]);
-});
-
-test('live verification requires actual text, the named tool or a complete stream; never prints bodies', async t => {
-  const f = await fixture(t, ({ body: b }, i) => {
-    if (i === 1) return json(reply([]));
-    if (i === 2) return json(reply([msg('pong')]));
-    if (i === 3) return json(reply([call('other', 1, '{}')]));
-    if (i === 4) return json(reply([call('gateway_test', 1, '{}')]));
-    if (i === 5) return sse([frame(delta('pong'))]);
-    return sse([frame(delta('pong')), frame(completed([msg('pong')]))]);
-  });
-  const run = mode => verifyGateway(cfg({ port: f.port }), { mode, model: 'mock-model' });
-  assert.equal((await run('text')).code, 'missing_complete_text');
-  assert.equal((await run('text')).ok, true);
-  assert.equal((await run('tool')).code, 'missing_expected_tool_call');
-  assert.equal((await run('tool')).ok, true);
-  assert.equal((await run('stream')).code, 'live_stream_error');
-  const success = await run('stream');
-  assert.equal(success.ok, true); assert.equal(success.summaryReceived, false); assert.equal(success.upstreamAttempts, 1);
-  assert.equal(f.history.length, 6);
-  assert.ok(f.history.every(r => r.body.model === 'mock-model'));
-  assert.doesNotMatch(JSON.stringify(success), /pong|local-test-token/);
 });
 
 const openssl = process.env.OA_GW_TEST_OPENSSL || (process.platform === 'win32' && fs.existsSync('C:/Program Files/Git/mingw64/bin/openssl.exe') ? 'C:/Program Files/Git/mingw64/bin/openssl.exe' : 'openssl');

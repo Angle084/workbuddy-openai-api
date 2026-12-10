@@ -273,11 +273,15 @@ function convertChat(body, cfg, memory) {
   if (cfg.summary === 'auto' && effort !== 'none' && (!cfg.summaryModels.size || cfg.summaryModels.has(model.toLowerCase()))) {
     out.reasoning = { ...out.reasoning, summary: 'auto' };
   }
-  const calls = new Set(), answered = new Set(), inserted = new Set();
+  const calls = new Set(), pending = new Set(), inserted = new Set();
+  function requireResults(field) {
+    if (pending.size) throw invalid(`Missing tool result for ${pending.values().next().value.slice(0, 128)}`, field);
+  }
   for (let i = 0; i < body.messages.length; i++) {
     const m = body.messages[i];
     const p = `messages.${i}`;
     if (!isObject(m)) throw invalid('Invalid message', p);
+    if (m.role === 'user' || m.role === 'assistant') requireResults(p);
     if (m.role === 'system' || m.role === 'developer') {
       out.input.push({ role: m.role, content: [{ type: 'input_text', text: textParts(m.content, p) }] });
     } else if (m.role === 'user') {
@@ -306,16 +310,17 @@ function convertChat(body, cfg, memory) {
           if (!inserted.has(r.id)) { inserted.add(r.id); out.input.push(r); }
         }
         calls.add(call.id);
+        pending.add(call.id);
         out.input.push(item);
       }
     } else if (m.role === 'tool' || m.role === 'function') {
       const id = m.tool_call_id;
-      if (!nonempty(id) || !calls.has(id) || answered.has(id)) throw invalid('Tool result must match one preceding tool call', p);
-      answered.add(id);
+      if (!pending.delete(id)) throw invalid('Tool result must match one preceding tool call', p);
       const output = typeof m.content === 'string' ? m.content : inputParts(m.content, p);
       out.input.push({ type: 'function_call_output', call_id: id, output });
     } else throw invalid('Unsupported message role', p);
   }
+  requireResults('messages');
   if (!out.input.length) throw invalid('No usable input messages', 'messages');
   if (body.tools != null) {
     const tools = convertTools(body.tools);
@@ -433,10 +438,10 @@ function nonStream(resp, model, memory, actualModel, showSummary) {
   const message = { role: 'assistant', content: content || (calls.length || refusal ? null : ''), refusal: refusal || null };
   if (showSummary && reason !== 'content_filter') {
     let text = '', bytes = 0;
-    for (const item of resp.output) for (const part of summaryParts(item)) {
+    summaries: for (const item of resp.output) for (const part of summaryParts(item)) {
       if (part?.type !== 'summary_text' || !nonempty(part.text) || !part.text.trim()) continue;
       const next = (text ? '\n\n' : '') + part.text, n = Buffer.byteLength(next);
-      if (bytes + n > SUMMARY_LIMIT) continue;
+      if (bytes + n > SUMMARY_LIMIT) break summaries;
       bytes += n;
       text += next;
     }
@@ -450,7 +455,7 @@ function nonStream(resp, model, memory, actualModel, showSummary) {
 // WHATWG event-stream line endings, multiline data and incremental strict UTF-8.
 async function* parseSse(source, maxBytes) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  let pending = '', skipLF = false, data = [], event = '', bytes = 0;
+  let pending = '', pendingBytes = 0, skipLF = false, data = [], event = '', bytes = 0;
   function line(s) {
     if (!s.length) {
       const result = data.length ? { type: event, data: data.join('\n') } : null;
@@ -476,13 +481,15 @@ async function* parseSse(source, maxBytes) {
     let m;
     while ((m = endings.exec(text))) {
       const frame = line(pending + text.slice(offset, m.index));
-      pending = '';
+      pending = ''; pendingBytes = 0;
       offset = endings.lastIndex;
       skipLF = m[0] === '\r' && offset === text.length;
       if (frame) yield frame;
     }
-    pending += text.slice(offset);
-    if (bytes + Buffer.byteLength(pending) > maxBytes) throw badUpstream('sse_event_too_large', 'Upstream SSE event exceeded the configured limit');
+    const tail = text.slice(offset);
+    pending += tail;
+    pendingBytes += Buffer.byteLength(tail);
+    if (bytes + pendingBytes > maxBytes) throw badUpstream('sse_event_too_large', 'Upstream SSE event exceeded the configured limit');
   }
   function decode(chunk, stream) {
     try { return decoder.decode(chunk, { stream }); }
@@ -519,7 +526,7 @@ function streamWriter(res, model, includeUsage, signal) {
 
 function summaryStream(writer) {
   const byId = new Map(), byIndex = new Map();
-  let bytes = 0, items = 0, parts = 0, visibleParts = 0;
+  let bytes = 0, items = 0, parts = 0, visibleParts = 0, truncated = false;
   function group(id, index) {
     const i = Number.isSafeInteger(index) && index >= 0 ? index : null;
     const key = nonempty(id) ? id : null;
@@ -533,7 +540,7 @@ function summaryStream(writer) {
     return g;
   }
   async function text(g, index, value, final) {
-    if (!g || !Number.isSafeInteger(index) || index < 0 || !nonempty(value)) return;
+    if (truncated || !g || !Number.isSafeInteger(index) || index < 0 || !nonempty(value)) return;
     let entry = g.get(index);
     if (!entry) {
       if (++parts > 512) return;
@@ -543,13 +550,15 @@ function summaryStream(writer) {
     if (final && !value.startsWith(entry.seen)) return;
     const tail = final ? value.slice(entry.seen.length) : value;
     const n = Buffer.byteLength(tail);
-    if (bytes + n > SUMMARY_LIMIT) return;
+    if (bytes + n > SUMMARY_LIMIT) { truncated = true; return; }
     bytes += n;
     entry.seen += tail;
     const pending = entry.seen.slice(entry.shown);
     // WorkBuddy's thought-chunk parser ignores whitespace-only deltas. Carry them to the next text.
     if (!pending.trim()) return;
     const separator = !entry.shown && visibleParts++ > 0 ? '\n\n' : '';
+    if (bytes + separator.length > SUMMARY_LIMIT) { truncated = true; return; }
+    bytes += separator.length;
     await writer.delta({ reasoning_content: separator + pending });
     entry.shown = entry.seen.length;
   }
@@ -731,7 +740,7 @@ function createGateway(cfg, options = {}) {
     const url = req.url.split('?', 1)[0];
     const localError = (err, more = {}) => sendJson(res, err.status, errorObject(err), { Connection: 'close', ...more });
     if (!trustedHost(req.headers.host)) return localError(new GatewayError(403, 'invalid_local_host', 'Use the loopback gateway address'));
-    if (req.method === 'GET' && url === '/health') return sendJson(res, 200, { ok: true, version: VERSION, mode: options.probe ? 'probe' : 'gateway' });
+    if (req.method === 'GET' && url === '/health') return sendJson(res, 200, { ok: true, version: VERSION });
     const chat = url === '/chat/completions' || url === '/v1/chat/completions';
     const models = url === '/models' || url === '/v1/models';
     if (!chat && !models) return localError(new GatewayError(404, 'not_found', 'Unknown gateway route'));
@@ -758,14 +767,17 @@ function createGateway(cfg, options = {}) {
       timer = setTimeout(() => controller.abort(timeout('upstream_total')), cfg.totalMs);
       let body, out;
       if (chat) {
-        bodyTimer = setTimeout(() => {
-          const err = new GatewayError(408, 'request_body_timeout', 'Timed out reading request body');
-          if (!signal.aborted) controller.abort(err);
-          if (!res.headersSent) localError(err);
-          req.resume();
-        }, cfg.bodyMs);
-        body = await readJson(req, cfg.maxBody, 'client');
-        clearTimeout(bodyTimer);
+        const stopUpload = () => {
+          if (res.destroyed || signal.reason.status === 499) return req.destroy();
+          // The request and response share a socket: flush the error before closing it.
+          res.once('finish', () => req.destroy());
+          localError(signal.reason);
+        };
+        signal.addEventListener('abort', stopUpload, { once: true });
+        bodyTimer = setTimeout(() => controller.abort(new GatewayError(408, 'request_body_timeout', 'Timed out reading request body')), cfg.bodyMs);
+        try { body = await readJson(req, cfg.maxBody, 'client'); }
+        finally { clearTimeout(bodyTimer); signal.removeEventListener('abort', stopUpload); }
+        signal.throwIfAborted();
         out = convertChat(body, cfg, memory);
       }
       signal.throwIfAborted();
@@ -834,7 +846,7 @@ function createGateway(cfg, options = {}) {
 function startSummaryProbe() {
   const { Readable } = require('node:stream');
   const { setTimeout: wait } = require('node:timers/promises');
-  const localToken = 'local-summary-probe-only';
+  const localToken = 'workbuddy-local-summary-probe-only';
   const model = 'gateway-thinking-probe';
   const cfg = configFrom({ OPENAI_API_KEY: 'mock-upstream-not-used', OA_GW_LOCAL_TOKEN: localToken, OA_GW_REASONING_SUMMARY: 'auto', OA_GW_CARRY_REASONING: '0', OA_GW_LOG: '0' }, { port: 8789 });
   const summaryText = '这是本地合成的推理摘要探针，不来自真实模型。';
@@ -859,7 +871,7 @@ function startSummaryProbe() {
       : body?.stream ? Readable.from(events()) : Readable.from([Buffer.from(JSON.stringify(response))]);
     return Object.assign(stream, { statusCode: 200, headers: { 'content-type': type } });
   } };
-  listenCli(createGateway(cfg, { transport, probe: true }), cfg.port, `Local fake-token only: ${localToken}; model: ${model}; no upstream network.`);
+  listenCli(createGateway(cfg, { transport }), cfg.port, `Local fake-token only: ${localToken}; model: ${model}; no upstream network.`);
 }
 
 function listenCli(server, port, details = '') {
@@ -878,93 +890,17 @@ function listenCli(server, port, details = '') {
   });
 }
 
-async function verifyGateway(cfg, live) {
-  let requests = 0;
-  let stage = 'health';
-  const diagnostics = { port: cfg.port, version: VERSION, mode: live?.mode || 'local' };
-  const fail = code => ({ ...diagnostics, ok: false, code, upstreamAttempts: requests });
-  const request = (route, body, auth) => new Promise((resolve, reject) => {
-    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
-    const r = http.request({ host: '127.0.0.1', port: cfg.port, path: route, agent: false,
-      signal: AbortSignal.timeout(90000), method: payload ? 'POST' : 'GET',
-      headers: { ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
-        ...(auth ? { Authorization: 'Bearer ' + cfg.token } : {}) } }, up => {
-      up.on('error', () => {});
-      resolve(up);
-    });
-    r.on('error', reject);
-    r.end(payload || undefined);
-  });
-  const post = (body, auth) => request('/v1/chat/completions', body, auth);
-  const read = r => readJson(r, 1024 * 1024, 'upstream');
-  try {
-    const h = await request('/health');
-    const health = await read(h);
-    if (h.statusCode !== 200 || health?.ok !== true || health.version !== VERSION || health.mode !== 'gateway') return fail('wrong_gateway_version');
-    stage = 'auth';
-    const unauth = await post({}, false);
-    if (unauth.statusCode !== 401) { unauth.destroy(); return fail('local_auth_not_verified'); }
-    if ((await read(unauth)).error?.code !== 'invalid_local_token') return fail('local_auth_not_verified');
-    if (!live) return { ...diagnostics, ok: true, authStatus: 401, upstreamAttempts: 0 };
-    diagnostics.model = live.model;
-    stage = 'live_request';
-    const body = { model: live.model, reasoning_effort: 'low', max_completion_tokens: 768,
-      messages: [{ role: 'user', content: live.mode === 'tool' ? 'Call gateway_test now.' : 'Reply with the single word pong.' }] };
-    if (live.mode === 'tool') {
-      body.tools = [{ type: 'function', function: { name: 'gateway_test', parameters: { type: 'object', properties: {}, additionalProperties: false }, strict: true } }];
-      body.tool_choice = { type: 'function', function: { name: 'gateway_test' } };
-    }
-    if (live.mode === 'stream') body.stream = true;
-    requests++;
-    const res = await post(body, true);
-    diagnostics.httpStatus = res.statusCode;
-    if (res.statusCode !== 200) { res.destroy(); return fail('live_http_error'); }
-    stage = 'live_response';
-    if (live.mode === 'stream') {
-      if (!/^text\/event-stream(?:\s*;|$)/i.test(res.headers['content-type'] || '')) { res.destroy(); return fail('expected_event_stream'); }
-      let done = false, finished = false, visible = false, summary = false;
-      for await (const frame of parseSse(res, 1024 * 1024)) {
-        if (done) return fail('trailing_sse_data');
-        if (frame.data === '[DONE]') { done = true; continue; }
-        const e = JSON.parse(frame.data);
-        if (e.error) return fail('live_stream_error');
-        const c = e.choices?.[0];
-        if (typeof c?.delta?.content === 'string' && c.delta.content.trim()) visible = true;
-        if (typeof c?.delta?.reasoning_content === 'string' && c.delta.reasoning_content.trim()) summary = true;
-        if (c?.finish_reason === 'stop') finished = true;
-      }
-      diagnostics.summaryReceived = summary;
-      if (!done || !finished || !visible) return fail('incomplete_stream');
-    } else {
-      const c = (await read(res)).choices?.[0];
-      if (live.mode === 'text' && (c?.finish_reason !== 'stop' || typeof c.message?.content !== 'string' || !c.message.content.trim())) return fail('missing_complete_text');
-      if (live.mode === 'tool') {
-        const call = c?.message?.tool_calls?.[0];
-        let params;
-        try { params = JSON.parse(call?.function?.arguments); } catch { /* validated below */ }
-        if (c?.finish_reason !== 'tool_calls' || !nonempty(call?.id) || call.function?.name !== 'gateway_test' || !isObject(params) || Object.keys(params).length) return fail('missing_expected_tool_call');
-      }
-    }
-    return { ...diagnostics, ok: true, authStatus: 401, upstreamAttempts: requests };
-  } catch { return fail(`${stage}_failed`); }
-}
-
-async function cli() {
+function cli() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--probe-summary') return startSummaryProbe();
-  let check = false, explicitFile, initModel, verify = false, live, port;
+  let check = false, explicitFile, initModel;
   while (args.length) {
     const arg = args.shift();
     if (arg === '--check-config' && !check) check = true;
     else if (arg === '--config-file' && !explicitFile && args[0] && !args[0].startsWith('--')) explicitFile = args.shift();
     else if (arg === '--init-config' && !initModel && args[0] && !args[0].startsWith('--')) initModel = args.shift();
-    else if (arg === '--port' && port === undefined && /^\d{1,5}$/.test(args[0] ?? '') && Number(args[0]) >= 1 && Number(args[0]) <= 65535) port = args.shift();
-    else if (arg === '--verify-local' && !verify) verify = true;
-    else if (arg === '--verify-live' && !live && /^(?:text|tool|stream)$/.test(args[0] ?? '') && /^[a-zA-Z0-9][a-zA-Z0-9_.:@-]{0,127}$/.test(args[1] ?? '')) {
-      live = { mode: args.shift(), model: args.shift() };
-    } else throw new Error('Usage: node oa-gateway.js [--config-file PATH] [--port PORT] [--check-config | --init-config MODEL_ID | --verify-local | --verify-live text|tool|stream MODEL_ID]');
+    else throw new Error('Usage: node oa-gateway.js [--config-file PATH] [--check-config | --init-config MODEL_ID]');
   }
-  if ([check, initModel, verify, live].filter(Boolean).length > 1) throw new Error('Select only one CLI operation');
   const profile = process.env.USERPROFILE || process.env.HOME;
   const configFile = explicitFile ?? (profile ? path.join(profile, '.workbuddy', 'oa-gateway-v2.env') : null);
   if (initModel) {
@@ -981,13 +917,7 @@ async function cli() {
     return;
   }
   if (explicitFile || (configFile && fs.existsSync(configFile))) process.loadEnvFile(configFile);
-  const cfg = configFrom(port === undefined ? process.env : { ...process.env, OA_GW_PORT: port });
-  if (verify || live) {
-    const result = await verifyGateway(cfg, live);
-    console.log(JSON.stringify(result));
-    if (!result.ok) process.exitCode = 1;
-    return;
-  }
+  const cfg = configFrom(process.env);
   if (check) {
     console.log(JSON.stringify({ config: 'ok', version: VERSION, listen: `127.0.0.1:${cfg.port}`, upstream: cfg.host, proxy: cfg.useProxy ? `${cfg.proxyHost}:${cfg.proxyPort}` : 'off', localAuth: 'required', reasoningSummary: cfg.summary, requestsSent: 0 }));
     return;
@@ -995,9 +925,9 @@ async function cli() {
   listenCli(createGateway(cfg), cfg.port);
 }
 if (require.main === module) {
-  cli().catch(e => {
+  try { cli(); } catch (e) {
     console.error(`[gateway] ${e.code ? 'Cannot load environment configuration' : e.message}`);
     process.exitCode = 1;
-  });
+  }
 }
-module.exports = { configFrom, createGateway, makeTransport, parseSse, convertChat, reasoningMemory, verifyGateway, VERSION };
+module.exports = { configFrom, createGateway, makeTransport, parseSse, convertChat, reasoningMemory, VERSION };
